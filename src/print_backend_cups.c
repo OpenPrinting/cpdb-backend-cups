@@ -197,6 +197,54 @@ static void acquire_session_bus_name(char *bus_name)
                    NULL);            //user_data free function
 }
 
+static void stop_listing_dialog(const char *dialog_name)
+{
+    Dialog *d = find_dialog(b, dialog_name);
+    if (d && d->keep_alive)
+        return;
+
+    set_dialog_cancel(b, dialog_name);
+    remove_frontend(b, dialog_name);
+    if (no_frontends(b))
+    {
+        /* Wait for any in-flight print threads before quitting */
+        g_mutex_unlock(&b->dialogs_mutex);
+        backend_obj_wait_for_print_threads(b);
+        g_mutex_lock(&b->dialogs_mutex);
+        if (no_frontends(b))
+        {
+            logdebug("No frontends connected and no print threads active — exiting.\n");
+            g_idle_add_once((GSourceOnceFunc)g_main_loop_quit, loop);
+        }
+    }
+}
+
+static void
+on_name_owner_changed(GDBusConnection *connection,
+                      const gchar *sender_name,
+                      const gchar *object_path,
+                      const gchar *interface_name,
+                      const gchar *signal_name,
+                      GVariant *parameters,
+                      gpointer user_data)
+{
+    const gchar *name = NULL;
+    const gchar *old_owner = NULL;
+    const gchar *new_owner = NULL;
+
+    g_variant_get(parameters, "(&s&s&s)", &name, &old_owner, &new_owner);
+    if (new_owner[0] != '\0')
+        return;
+
+    g_mutex_lock(&b->dialogs_mutex);
+    if (find_dialog(b, name) != NULL)
+    {
+        logdebug("Client %s disconnected without calling doListing(false)\n", name);
+        stop_listing_dialog(name);
+    }
+    g_mutex_unlock(&b->dialogs_mutex);
+}
+
 static void
 on_name_acquired(GDBusConnection *connection,
                  const gchar *name,
@@ -206,6 +254,16 @@ on_name_acquired(GDBusConnection *connection,
     b->skeleton = print_backend_skeleton_new();
     connect_to_signals();
     connect_to_dbus(b, CPDB_BACKEND_OBJ_PATH);
+    g_dbus_connection_signal_subscribe(connection,
+                                       "org.freedesktop.DBus",
+                                       "org.freedesktop.DBus",
+                                       "NameOwnerChanged",
+                                       "/org/freedesktop/DBus",
+                                       NULL,
+                                       G_DBUS_SIGNAL_FLAGS_NONE,
+                                       on_name_owner_changed,
+                                       NULL,
+                                       NULL);
 }
 
 static gboolean on_handle_get_all_printers(PrintBackend *interface,
@@ -421,24 +479,8 @@ static gboolean on_handle_do_listing(PrintBackend *interface,
     g_mutex_lock(&b->dialogs_mutex);
     if(!is_listed){
         const char *dialog_name = g_dbus_method_invocation_get_sender(invocation);
-        Dialog *d = find_dialog(b, dialog_name);
-        if (d && d->keep_alive)
-            goto out;
-
-        set_dialog_cancel(b, dialog_name);
-        remove_frontend(b, dialog_name);
-        if (no_frontends(b))
-        {
-            /* Wait for any in-flight print threads before quitting */
-            g_mutex_unlock(&b->dialogs_mutex);
-            backend_obj_wait_for_print_threads(b);
-            g_mutex_lock(&b->dialogs_mutex);
-            logdebug("No frontends connected and no print threads active — exiting.\n");
-            g_idle_add_once((GSourceOnceFunc)g_main_loop_quit, loop);
-        }
+        stop_listing_dialog(dialog_name);
     }
-
-out:
     print_backend_complete_do_listing(interface, invocation);
     g_mutex_unlock(&b->dialogs_mutex);
     return TRUE;
