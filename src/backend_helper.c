@@ -21,6 +21,32 @@ static unsigned int HttpLocalTimeout = 5;
 
 static void *print_data_thread(void *data);
 
+/*
+ * Cancel a job that was created with cupsCreateDestJob() but never handed
+ * over as a finished document.  Without this, every failure path leaves an
+ * orphaned job queued in cupsd.
+ *
+ * Use a fresh connection: on some failure paths a chunked document POST is
+ * still open on this thread's CUPS_HTTP_DEFAULT, and sending Cancel-Job on
+ * that same connection would corrupt the stream (and may fail to cancel).
+ */
+static void cancel_created_job(cups_dest_t *dest, int job_id)
+{
+    http_t *http = cupsConnectDest(dest, CUPS_DEST_FLAGS_NONE, 5000, NULL,
+                                   NULL, 0, NULL, NULL);
+    if (http == NULL) {
+        logwarn("Could not connect to cancel print job %d: %s\n", job_id,
+                cupsLastErrorString());
+        return;
+    }
+
+    ipp_status_t status = cupsCancelDestJob(http, dest, job_id);
+    httpClose(http);
+    if (status != IPP_STATUS_OK)
+        logwarn("Could not cancel print job %d: %s\n", job_id,
+                cupsLastErrorString());
+}
+
 Mappings *map;
 
 char *get_printer_name_for_cups_dest(const cups_dest_t *dest)
@@ -2967,6 +2993,7 @@ void print_socket(PrinterCUPS *p, int num_settings, GVariant *settings,
 	    logwarn("job not created: %s\n" , cupsLastErrorString());
         snprintf(error_msg, error_msg_len, "job not created: %s", cupsLastErrorString());
         close(socket_fd);
+        cupsFreeOptions(num_options, options);
 	   return;
     }
 
@@ -2984,12 +3011,14 @@ void print_socket(PrinterCUPS *p, int num_settings, GVariant *settings,
 
      if (bind(socket_fd, (struct sockaddr *)&server_addr , sizeof(server_addr)) == -1){
         logwarn("Bind failed");
+        cancel_created_job(p->dest, job_id);
         close(socket_fd);
         cupsFreeOptions(num_options, options);
         return;
     } 
     if(listen(socket_fd, 1) == -1) {
         logwarn("listen failed");
+        cancel_created_job(p->dest, job_id);
         close(socket_fd);
         cupsFreeOptions(num_options, options);
         return;
@@ -3018,6 +3047,7 @@ void print_socket(PrinterCUPS *p, int num_settings, GVariant *settings,
     pthread_t thread;
     if (pthread_create(&thread, NULL, print_data_thread, thread_data) != 0) {
         logwarn("Error creating thread");
+        cancel_created_job(p->dest, job_id);
         g_mutex_lock(&b->print_threads_mutex);
         b->active_print_threads--;
         g_mutex_unlock(&b->print_threads_mutex);
@@ -3072,6 +3102,7 @@ void print_fd(PrinterCUPS *p, int num_settings, GVariant *settings,
         logwarn("print_fd: socketpair failed: %s\n", strerror(errno));
         snprintf(error_msg, error_msg_len,
                  "socketpair failed: %s", strerror(errno));
+        cancel_created_job(p->dest, job_id);
         cupsFreeOptions(num_options, options);
         return;
     }
@@ -3098,6 +3129,7 @@ void print_fd(PrinterCUPS *p, int num_settings, GVariant *settings,
     if (pthread_create(&thread, NULL, print_data_thread, thread_data) != 0)
     {
         logwarn("print_fd: pthread_create failed\n");
+        cancel_created_job(p->dest, job_id);
         g_mutex_lock(&b->print_threads_mutex);
         b->active_print_threads--;
         g_mutex_unlock(&b->print_threads_mutex);
@@ -3117,6 +3149,9 @@ void print_fd(PrinterCUPS *p, int num_settings, GVariant *settings,
 static void *print_data_thread(void *data) {
     PrintDataThreadData *thread_data = (PrintDataThreadData *)data;
     char *buffer = g_malloc(65536);
+    cups_dinfo_t *dinfo = NULL;
+    int client_fd = thread_data->use_fd ? thread_data->socket_fd : -1;
+    gboolean job_failed = TRUE;  /* cleared only when the document was finished */
 
     /*
      * Use CUPS_HTTP_DEFAULT so the CUPS library connects to cupsd via the
@@ -3126,63 +3161,23 @@ static void *print_data_thread(void *data) {
      * ticket. Using p->http here would fail because that is a TCP connection
      * where peer credential auth is impossible.
      */
-    cups_dinfo_t *dinfo = cupsCopyDestInfo(CUPS_HTTP_DEFAULT, thread_data->dest);
+    dinfo = cupsCopyDestInfo(CUPS_HTTP_DEFAULT, thread_data->dest);
     if (dinfo == NULL) {
         logerror("print_data_thread: could not get dest info: %s\n",
                  cupsLastErrorString());
-        close(thread_data->socket_fd);
-        cupsFreeOptions(thread_data->num_options, thread_data->options);
-        cupsFreeDests(1, thread_data->dest);
-        g_free(buffer);
-        /* Save synchronization fields before freeing */
-        GMutex *mtx  = thread_data->print_threads_mutex;
-        GCond  *cond = thread_data->print_threads_cond;
-        int    *cnt  = thread_data->active_print_threads;
-        g_free(thread_data);
-        /* Decrement active thread count and signal waiters */
-        if (cnt)
-        {
-            g_mutex_lock(mtx);
-            (*cnt)--;
-            g_cond_broadcast(cond);
-            g_mutex_unlock(mtx);
-        }
-        return NULL;
+        goto cleanup;
     }
 
-    /* Wait for the frontend to connect and start sending print data .
+    /* Wait for the frontend to connect and start sending print data.
      * Get the connected client fd.
-     * FD path:     socket_fd is already the connected peer , use directly.
-     * Legacy path: socket_fd is a listening socket , call accept().
-    */
-
-    int client_fd;
-    if (thread_data->use_fd){
-        client_fd = thread_data->socket_fd;
-    } else {
+     * FD path:     socket_fd is already the connected peer, use directly.
+     * Legacy path: socket_fd is a listening socket, call accept().
+     */
+    if (!thread_data->use_fd) {
         client_fd = accept(thread_data->socket_fd, NULL, NULL);
         if (client_fd == -1) {
-            logwarn("print_data_thread: accept failed: %s\n", 
-                strerror(errno));
-            cupsFreeDestInfo(dinfo);
-            close(thread_data->socket_fd);
-            cupsFreeOptions(thread_data->num_options, thread_data->options);
-            cupsFreeDests(1, thread_data->dest);
-            g_free(buffer);
-            /* Save synchronization fields before freeing */
-            GMutex *mtx  = thread_data->print_threads_mutex;
-            GCond  *cond = thread_data->print_threads_cond;
-            int    *cnt  = thread_data->active_print_threads;
-            g_free(thread_data);
-            /* Decrement active thread count and signal waiters */
-            if (cnt)
-            {
-                g_mutex_lock(mtx);
-                (*cnt)--;
-                g_cond_broadcast(cond);
-                g_mutex_unlock(mtx);
-            }
-            return NULL;
+            logwarn("print_data_thread: accept failed: %s\n", strerror(errno));
+            goto cleanup;
         }
     }
 
@@ -3190,7 +3185,7 @@ static void *print_data_thread(void *data) {
      * cupsStartDestDocument begins a chunked HTTP POST on this thread's
      * CUPS_HTTP_DEFAULT connection. cupsWriteRequestData and
      * cupsFinishDestDocument must be called on the same thread to continue
-     * and finish that same HTTP POST — CUPS_HTTP_DEFAULT is per-thread
+     * and finish that same HTTP POST - CUPS_HTTP_DEFAULT is per-thread
      * (stored in _cups_globals_t), so mixing threads here would use a
      * different connection and corrupt the stream.
      *
@@ -3213,64 +3208,58 @@ static void *print_data_thread(void *data) {
                               1) != HTTP_STATUS_CONTINUE) {
         logerror("print_data_thread: could not start document: %s\n",
                  cupsLastErrorString());
-        cupsFreeDestInfo(dinfo);
-        close(client_fd);
-        if (!thread_data->use_fd)
-            close(thread_data->socket_fd);
-        cupsFreeOptions(thread_data->num_options, thread_data->options);
-        cupsFreeDests(1, thread_data->dest);
-        g_free(buffer);
-        /* Save synchronization fields before freeing */
-        GMutex *mtx  = thread_data->print_threads_mutex;
-        GCond  *cond = thread_data->print_threads_cond;
-        int    *cnt  = thread_data->active_print_threads;
-        g_free(thread_data);
-        /* Decrement active thread count and signal waiters */
-        if (cnt)
-        {
-            g_mutex_lock(mtx);
-            (*cnt)--;
-            g_cond_broadcast(cond);
-            g_mutex_unlock(mtx);
-        }
-        return NULL;
+        goto cleanup;
     }
 
     /* Read print data from the socket and forward it to CUPS */
     ssize_t bytes_read;
-    while ((bytes_read = read(client_fd, buffer, 65536)) > 0) {
+    while ((bytes_read = read(client_fd, buffer, 65536)) != 0) {
+        if (bytes_read < 0) {
+            if (errno == EINTR)
+                continue;
+            logerror("print_data_thread: error reading print data: %s\n",
+                     strerror(errno));
+            goto cleanup;
+        }
         if (cupsWriteRequestData(CUPS_HTTP_DEFAULT, buffer, bytes_read)
                 != HTTP_STATUS_CONTINUE) {
-            logerror("print_data_thread: error writing print data\n");
-            break;
+            logerror("print_data_thread: error writing print data: %s\n",
+                     cupsLastErrorString());
+            goto cleanup;
         }
     }
-    close(client_fd);
 
     /* Finalise the document and report the result */
     if (cupsFinishDestDocument(CUPS_HTTP_DEFAULT,
-                               thread_data->dest, dinfo) == IPP_STATUS_OK)
+                               thread_data->dest, dinfo) == IPP_STATUS_OK) {
         logdebug("Document send succeeded.\n");
-    else
+        job_failed = FALSE;
+    } else {
         logerror("Document send failed: %s\n", cupsLastErrorString());
-
-    cupsFreeDestInfo(dinfo);
-    /* when using print_socket method */
-    if (!thread_data->use_fd){
-        close(thread_data->socket_fd);
     }
 
+cleanup:
+    /* A job that never became a complete document must not stay in cupsd. */
+    if (job_failed)
+        cancel_created_job(thread_data->dest, thread_data->job_id);
+
+    if (client_fd >= 0)
+        close(client_fd);
+    if (!thread_data->use_fd && thread_data->socket_fd >= 0)
+        close(thread_data->socket_fd);
+    if (dinfo)
+        cupsFreeDestInfo(dinfo);
     cupsFreeOptions(thread_data->num_options, thread_data->options);
     cupsFreeDests(1, thread_data->dest);
     g_free(buffer);
+
     /* Save synchronization fields before freeing */
     GMutex *mtx  = thread_data->print_threads_mutex;
     GCond  *cond = thread_data->print_threads_cond;
     int    *cnt  = thread_data->active_print_threads;
     g_free(thread_data);
     /* Decrement active thread count and signal waiters */
-    if (cnt)
-    {
+    if (cnt) {
         g_mutex_lock(mtx);
         (*cnt)--;
         g_cond_broadcast(cond);
