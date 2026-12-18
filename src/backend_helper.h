@@ -331,8 +331,9 @@ void print_fd(PrinterCUPS *p, int num_settings, GVariant *settings,
               char *error_msg, int error_msg_len, BackendObj *b);
 
 /**
- * Wait for all in-flight print threads to complete.
- * Blocks until active_print_threads == 0.
+ * Wait for all in-flight print threads to complete, with a time limit so a
+ * thread stuck on a vanished client cannot block backend shutdown forever.
+ * Returns once active_print_threads == 0 or the deadline expires.
  */
 void backend_obj_wait_for_print_threads(BackendObj *b);
 

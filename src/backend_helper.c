@@ -2,6 +2,7 @@
 #include <cups/cups.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -679,7 +680,11 @@ gboolean ensure_dest_info(PrinterCUPS *p)
 int get_supported(PrinterCUPS *p, char ***supported_values, const char *option_name)
 {
     char **values;
-    ensure_dest_info(p);
+    if (!ensure_dest_info(p)) {
+        logwarn("Could not get destination info for %s\n", p->name);
+        *supported_values = NULL;
+        return 0;
+    }
     ipp_attribute_t *attrs =
         cupsFindDestSupported(CUPS_HTTP_DEFAULT, p->dest, p->dinfo, option_name);
     int i, count = ippGetCount(attrs);
@@ -2867,12 +2872,20 @@ const char *get_printer_state(PrinterCUPS *p)
 
 void backend_obj_wait_for_print_threads(BackendObj *b)
 {
+    /* Never block shutdown forever: a print thread may be stuck waiting for
+     * a client that disconnected without ever connecting to its socket. */
+    gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
     g_mutex_lock(&b->print_threads_mutex);
     while (b->active_print_threads > 0)
     {
         logdebug("Waiting for %d active print thread(s) to finish...\n",
                  b->active_print_threads);
-        g_cond_wait(&b->print_threads_cond, &b->print_threads_mutex);
+        if (!g_cond_wait_until(&b->print_threads_cond, &b->print_threads_mutex,
+                               deadline)) {
+            logwarn("Timed out waiting for print threads; %d still active\n",
+                    b->active_print_threads);
+            break;
+        }
     }
     g_mutex_unlock(&b->print_threads_mutex);
 }
@@ -2941,6 +2954,15 @@ void print_socket(PrinterCUPS *p, int num_settings, GVariant *settings,
     int socket_option = 1;
     setsockopt(socket_fd, SOL_SOCKET, SO_REUSEADDR, &socket_option,
     sizeof(socket_option));
+
+    /*
+     * If a frontend requests a socket print and then dies, accept() would
+     * otherwise wait forever and keep both the print thread and backend
+     * shutdown blocked. Bound the wait for the client to connect.
+     */
+    struct timeval accept_timeout = { .tv_sec = 10, .tv_usec = 0 };
+    setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &accept_timeout,
+               sizeof(accept_timeout));
      
     // Create base directories
     const char *base = getenv("XDG_RUNTIME_DIR");
@@ -2979,7 +3001,8 @@ void print_socket(PrinterCUPS *p, int num_settings, GVariant *settings,
      struct sockaddr_un server_addr;
      memset(&server_addr, 0, sizeof(server_addr));
      server_addr.sun_family = AF_UNIX;
-     strncpy(server_addr.sun_path, socket_path, sizeof(server_addr.sun_path) - 1);
+     snprintf(server_addr.sun_path, sizeof(server_addr.sun_path), "%s",
+              socket_path);
      unlink(socket_path);
 
      if (bind(socket_fd, (struct sockaddr *)&server_addr , sizeof(server_addr)) == -1){
@@ -3308,7 +3331,7 @@ void free_Dialog(Dialog *d)
 {
     logdebug("freeing dialog..\n");
     g_hash_table_destroy(d->printers);
-    free(d);
+    g_free(d);
 }
 
 /*********Mappings********/
