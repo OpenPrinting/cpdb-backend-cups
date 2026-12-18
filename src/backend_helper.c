@@ -3169,38 +3169,23 @@ void print_fd(PrinterCUPS *p, int num_settings, GVariant *settings,
     *peer_fd = sv[1];   /* frontend writes print data into this */
 }
 
-static void *print_data_thread(void *data) {
-    PrintDataThreadData *thread_data = (PrintDataThreadData *)data;
-    char *buffer = g_malloc(65536);
-    cups_dinfo_t *dinfo = NULL;
-    int client_fd = thread_data->use_fd ? thread_data->socket_fd : -1;
-    gboolean job_failed = TRUE;  /* cleared only when the document was finished */
+/*
+ * Forward print data from the client fd to CUPS and finish the document.
+ * Returns TRUE only when the document was finished successfully.
+ * The connected client fd is closed here on every path.
+ */
+static gboolean stream_print_data(PrintDataThreadData *thread_data,
+                                  cups_dinfo_t *dinfo, char *buffer)
+{
+    int client_fd;
 
-    /*
-     * Use CUPS_HTTP_DEFAULT so the CUPS library connects to cupsd via the
-     * Unix domain socket on this thread. The kernel then automatically
-     * vouches for our UID via peer credentials (SO_PEERCRED), satisfying
-     * the authenticated CUPS policy without needing a password or Kerberos
-     * ticket. Using p->http here would fail because that is a TCP connection
-     * where peer credential auth is impossible.
-     */
-    dinfo = cupsCopyDestInfo(CUPS_HTTP_DEFAULT, thread_data->dest);
-    if (dinfo == NULL) {
-        logerror("print_data_thread: could not get dest info: %s\n",
-                 cupsLastErrorString());
-        goto cleanup;
-    }
-
-    /* Wait for the frontend to connect and start sending print data.
-     * Get the connected client fd.
-     * FD path:     socket_fd is already the connected peer, use directly.
-     * Legacy path: socket_fd is a listening socket, call accept().
-     */
-    if (!thread_data->use_fd) {
+    if (thread_data->use_fd) {
+        client_fd = thread_data->socket_fd;
+    } else {
         client_fd = accept(thread_data->socket_fd, NULL, NULL);
         if (client_fd == -1) {
             logwarn("print_data_thread: accept failed: %s\n", strerror(errno));
-            goto cleanup;
+            return FALSE;
         }
     }
 
@@ -3231,47 +3216,81 @@ static void *print_data_thread(void *data) {
                               1) != HTTP_STATUS_CONTINUE) {
         logerror("print_data_thread: could not start document: %s\n",
                  cupsLastErrorString());
-        goto cleanup;
+        close(client_fd);
+        return FALSE;
     }
 
     /* Read print data from the socket and forward it to CUPS */
     ssize_t bytes_read;
+    gboolean failed = FALSE;
     while ((bytes_read = read(client_fd, buffer, 65536)) != 0) {
         if (bytes_read < 0) {
             if (errno == EINTR)
                 continue;
             logerror("print_data_thread: error reading print data: %s\n",
                      strerror(errno));
-            goto cleanup;
+            failed = TRUE;
+            break;
         }
         if (cupsWriteRequestData(CUPS_HTTP_DEFAULT, buffer, bytes_read)
                 != HTTP_STATUS_CONTINUE) {
             logerror("print_data_thread: error writing print data: %s\n",
                      cupsLastErrorString());
-            goto cleanup;
+            failed = TRUE;
+            break;
         }
     }
+    close(client_fd);
+
+    /* Do not finish a document whose transfer failed. */
+    if (failed)
+        return FALSE;
 
     /* Finalise the document and report the result */
     if (cupsFinishDestDocument(CUPS_HTTP_DEFAULT,
-                               thread_data->dest, dinfo) == IPP_STATUS_OK) {
-        logdebug("Document send succeeded.\n");
-        job_failed = FALSE;
-    } else {
+                               thread_data->dest, dinfo) != IPP_STATUS_OK) {
         logerror("Document send failed: %s\n", cupsLastErrorString());
+        return FALSE;
     }
 
-cleanup:
+    logdebug("Document send succeeded.\n");
+    return TRUE;
+}
+
+static void *print_data_thread(void *data) {
+    PrintDataThreadData *thread_data = (PrintDataThreadData *)data;
+    char *buffer = g_malloc(65536);
+    gboolean success = FALSE;
+
+    /*
+     * Use CUPS_HTTP_DEFAULT so the CUPS library connects to cupsd via the
+     * Unix domain socket on this thread. The kernel then automatically
+     * vouches for our UID via peer credentials (SO_PEERCRED), satisfying
+     * the authenticated CUPS policy without needing a password or Kerberos
+     * ticket. Using p->http here would fail because that is a TCP connection
+     * where peer credential auth is impossible.
+     */
+    cups_dinfo_t *dinfo = cupsCopyDestInfo(CUPS_HTTP_DEFAULT, thread_data->dest);
+    if (dinfo == NULL) {
+        logerror("print_data_thread: could not get dest info: %s\n",
+                 cupsLastErrorString());
+        /* No document was started; close the socket in both paths. */
+        close(thread_data->socket_fd);
+    } else {
+        success = stream_print_data(thread_data, dinfo, buffer);
+        cupsFreeDestInfo(dinfo);
+        /*
+         * In the legacy path this is the listening socket; the connected
+         * fd was already closed by stream_print_data().
+         */
+        if (!thread_data->use_fd)
+            close(thread_data->socket_fd);
+    }
+
     /* A job that never became a complete document must not stay in cupsd. */
-    if (job_failed)
+    if (!success)
         cancel_created_job(thread_data->dest, thread_data->job_id);
 
-    if (client_fd >= 0)
-        close(client_fd);
-    if (!thread_data->use_fd && thread_data->socket_fd >= 0)
-        close(thread_data->socket_fd);
-    if (dinfo)
-        cupsFreeDestInfo(dinfo);
     cupsFreeOptions(thread_data->num_options, thread_data->options);
     cupsFreeDests(1, thread_data->dest);
     g_free(buffer);
