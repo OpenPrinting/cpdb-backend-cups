@@ -1,4 +1,157 @@
-# CHANGES - Common Print Dialog Backends - CUPS Backend - v2.0b7 - 2025-02-20
+# CHANGES - Common Print Dialog Backends - CUPS Backend - v2.0b8 - 2026-12-21
+
+## CHANGES IN V2.0b8 (21st December 2026)
+
+- Add capability management functions and integrate them with the D-Bus
+  interface
+  (Pull request #67)
+
+- Expose PPD file options on CUPS-2.x-driver-based queues
+  (Pull request #81)
+
+- Support containerized backends by communicating through socket paths
+  (Pull request #65)
+
+- Move the print socket to XDG_RUNTIME_DIR
+  (Pull request #60)
+
+- Print pipeline: cancel failed CUPS jobs and use one cleanup path
+  When a step after `cupsCreateDestJob()` fails (bind/listen, socketpair,
+  thread creation, `cupsCopyDestInfo`, `cupsStartDestDocument`), the CUPS job
+  is cancelled instead of being left behind without a document, and the
+  duplicated cleanup blocks are collapsed into one helper
+  (Pull request #97)
+
+- Bound waits and fix small ownership issues
+  (Pull request #98)
+
+- Clean up the dialog when the D-Bus client disconnects
+  (Pull request #86)
+
+- Fix authentication failure when printing to a CUPS policy which needs
+  authentication
+  (Pull request #61)
+
+- Fix a deadlock in print job submission and the socket communication
+  (Pull request #50)
+
+- Fix document transfer and socket synchronization
+  (Pull request #44)
+
+- Fix socket communication
+  (Pull request #47)
+
+- Range-check printer-state before indexing the state map (OCU-01-005)
+  (Pull request #69)
+
+- Restore printer-state range checks (OCU-01-005)
+  (Pull request #84)
+
+- Settings arrays: stop reading when the array ends and test arrays shorter
+  than the claimed count (OCU-01-026)
+  (Pull request #78)
+
+- Return NULL when the dialog was never registered (OCU-01-027)
+  (Pull request #80)
+
+- Add a GMutex to serialize access to the dialogs and printer hash tables
+  and add NULL checks throughout
+  (Pull request #66)
+
+- Always send the D-Bus method reply
+  (Pull request #56)
+
+- Return the socket path to the frontend when the print job fails
+  (Pull request #53)
+
+- Fix buffer size issues in `print_socket()`
+  (Pull request #49)
+
+- Fix memory leaks in the translation path
+  (Pull request #74)
+
+- Fix memory leaks in `get_all_options()`
+  (Pull request #75)
+
+- Fix memory-management findings from cppcheck in backend_helper.c
+  (Pull request #72)
+
+- Fix cppcheck 2.19 findings
+  (Pull request #82)
+
+- Do not manage `http_t` manually, use `CUPS_HTTP_DEFAULT` everywhere
+  (Pull request #64)
+
+- Improve `print_socket()` error handling and the D-Bus error returned to
+  the frontend
+  (Pull request #59)
+
+- Handle a missing HOME environment variable in `print_socket()` and free
+  options and strings on failure paths
+  (Pull request #58)
+
+- Add NULL input validation in `extractHostFromURI()`
+  (Pull request #48)
+
+- Fix the socket path
+  (Pull request #46)
+
+- Improve logging: replace `perror()` with `logwarn()`
+  (Pull request #55)
+
+- Improve logging: change `printf()` to `logwarn()`
+  (Pull request #52)
+
+- `run-tests.sh`: Do not block the test bed clean-up
+  (Commit f0d987c)
+
+- `run-tests.sh`: Remove the "Printcap" line from cups-files.conf
+  (Commit d43d9d4)
+
+- CI: Add Build & Test and CodeQL workflows
+  (Pull request #45)
+
+- CI: Add workflow_dispatch triggers for manual runs
+  (Pull request #51)
+
+- CI: Multi-architecture and multi-CUPS (2.4, 2.5, 3.x) build and test
+  support
+  (Pull request #70)
+
+- CI: Add cppcheck static analysis
+  (Pull request #73)
+
+- CI: Set least-privilege permissions for the workflows
+  (Pull request #87)
+
+- CI: Stop hardcoding pdfio's minimum version
+  (Pull request #85)
+
+- Tests: Portable cupsd lookup with fallback in `run-tests.sh`
+  (Commit b9a036d)
+
+- Tests: Remove an unmatched cppcheck suppression in
+  test_extractHostFromURI.c
+  (Pull request #76)
+
+- Fix the CUPS 3.x build with GCC 14+ (destination callback return type)
+  (Pull request #83)
+
+- Fix the `acquire_session_bus_name()` prototype (GCC 15 build)
+  (Pull request #41)
+
+- Fixups for Fedora hardened build flags
+  (Pull request #43)
+
+- Drop the unused dependency on libcrypt
+  (Pull request #62)
+
+- Build: Export CUPS_SBINDIR to the tests via TESTS_ENVIRONMENT
+  (Pull request #77)
+
+- Documentation: Document the CodeQL setup in the README
+  (Pull request #71)
+
 
 ## CHANGES IN V2.0b7 (20th February 2025)
 
