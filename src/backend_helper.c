@@ -3405,51 +3405,41 @@ cpdb_dest_cb_ret_t add_printer_to_ht(void *user_data, unsigned flags, cups_dest_
 
     return 1;
 }
-cpdb_dest_cb_ret_t add_printer_to_ht_no_temp(void *user_data, unsigned flags, cups_dest_t *dest)
-{
-    if (cups_is_temporary(dest))
-        return 1;
-    GHashTable *h = (GHashTable *)user_data;
-    char *printername = get_printer_name_for_cups_dest(dest);
-    cups_dest_t *dest_copy = NULL;
-    cupsCopyDest(dest, 0, &dest_copy);
-    g_hash_table_insert(h, printername, dest_copy);
-    return 1;
-}
 
-cpdb_dest_cb_ret_t add_printer_to_ht_no_remote(void *user_data, unsigned flags, cups_dest_t *dest)
+/* What cups_get_printers() hands to its cupsEnumDests() callback. */
+typedef struct
 {
-    if (cups_is_remote(dest))
+    GHashTable *printers;
+    gboolean notemp;
+    gboolean noremote;
+} PrinterFilter;
+
+static cpdb_dest_cb_ret_t add_filtered_printer_to_ht(void *user_data, unsigned flags, cups_dest_t *dest)
+{
+    PrinterFilter *filter = (PrinterFilter *)user_data;
+    if (filter->notemp && cups_is_temporary(dest))
         return 1;
-    GHashTable *h = (GHashTable *)user_data;
-    char *printername = get_printer_name_for_cups_dest(dest);
-    cups_dest_t *dest_copy = NULL;
-    cupsCopyDest(dest, 0, &dest_copy);
-    g_hash_table_insert(h, printername, dest_copy);
-    return 1;
+    if (filter->noremote && cups_is_remote(dest))
+        return 1;
+    return add_printer_to_ht(filter->printers, flags, dest);
 }
 
 GHashTable *cups_get_printers(gboolean notemp, gboolean noremote)
 {
-    cups_dest_cb_t cb = add_printer_to_ht;
     unsigned type = 0, mask = 0;
-    if (noremote)
-    {
-        cb = add_printer_to_ht_no_remote;
-    }
-    if (notemp)
-    {
-        cb = add_printer_to_ht_no_temp;
-    }
 
     GHashTable *printers_ht = g_hash_table_new(g_str_hash, g_str_equal);
+    PrinterFilter filter;
+    filter.printers = printers_ht;
+    filter.notemp = notemp;
+    filter.noremote = noremote;
     cupsEnumDests(CUPS_DEST_FLAGS_NONE,
                   3000,         //timeout
                   NULL,         //cancel
                   type,         //TYPE
                   mask,         //MASK
-                  cb,           //function
-                  printers_ht); //user_data
+                  add_filtered_printer_to_ht, //function
+                  &filter);     //user_data
 
     return printers_ht;
 }
