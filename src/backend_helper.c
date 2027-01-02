@@ -141,7 +141,16 @@ void connect_to_dbus(BackendObj *b, char *obj_path)
 
 void add_frontend(BackendObj *b, const char *dialog_name)
 {
-    Dialog *d = get_new_Dialog();
+    Dialog *d = find_dialog(b, dialog_name);
+    if (d != NULL)
+    {
+        /* Known frontend: start a new listing, but keep its settings */
+        g_hash_table_remove_all(d->printers);
+        d->cancel = 0;
+        return;
+    }
+
+    d = get_new_Dialog();
     g_hash_table_insert(b->dialogs, g_strdup(dialog_name), d);
     b->num_frontends++;
 }
