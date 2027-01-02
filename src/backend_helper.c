@@ -567,11 +567,15 @@ void notify_added_printers(BackendObj *b, const char *dialog_name, GHashTable *n
 gboolean get_hide_remote(BackendObj *b, const char *dialog_name)
 {
     Dialog *d = (Dialog *)g_hash_table_lookup(b->dialogs, dialog_name);
+    if (!d)
+        return FALSE;
     return d->hide_remote;
 }
 gboolean get_hide_temp(BackendObj *b, const char *dialog_name)
 {
     Dialog *d = (Dialog *)g_hash_table_lookup(b->dialogs, dialog_name);
+    if (!d)
+        return FALSE;
     return d->hide_temp;
 }
 void refresh_printer_list(BackendObj *b, const char *dialog_name)
