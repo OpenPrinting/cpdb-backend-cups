@@ -3659,6 +3659,10 @@ gboolean cups_is_remote(cups_dest_t *dest)
 
     const char *uri = cfResolveURI(device_uri);
 
+    // A DNS-SD printer which is switched off cannot be resolved
+    if (uri == NULL)
+        return TRUE;
+
     fprintf(stderr, "XXX10: deviceURI: %s \n", device_uri);
     fprintf(stderr, "XXX11: cfURI: %s \n", uri);
 
