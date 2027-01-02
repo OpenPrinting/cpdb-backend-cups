@@ -357,6 +357,7 @@ static gboolean on_handle_get_filtered_printer_list(PrintBackend *interface,
     num_printers = g_hash_table_size(table);
     if (num_printers == 0)
     {
+        g_hash_table_destroy(table);
         printers = g_variant_new_array(G_VARIANT_TYPE ("(v)"), NULL, 0);
         print_backend_complete_get_filtered_printer_list(interface, invocation, 0, printers);
         goto unlock;
