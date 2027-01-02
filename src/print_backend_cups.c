@@ -346,6 +346,7 @@ static gboolean on_handle_get_filtered_printer_list(PrintBackend *interface,
     char *name, *info, *location, *make;
 
     const char *dialog_name = g_dbus_method_invocation_get_sender(invocation);
+    add_frontend(b, dialog_name);
     gboolean hide_temp = get_hide_temp(b, dialog_name);
     gboolean hide_remote = get_hide_remote(b, dialog_name);
     g_mutex_unlock(&b->dialogs_mutex);
@@ -353,7 +354,6 @@ static gboolean on_handle_get_filtered_printer_list(PrintBackend *interface,
     GHashTable *table = cups_get_printers(hide_temp, hide_remote);
 
     g_mutex_lock(&b->dialogs_mutex);
-    add_frontend(b, dialog_name);
     num_printers = g_hash_table_size(table);
     if (num_printers == 0)
     {
